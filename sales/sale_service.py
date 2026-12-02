@@ -1820,8 +1820,16 @@ def create_sale(
     )
 
     built = []
-    for entry in items_data:
-        built += _build_item(receipt, entry)  # creates one or more line items
+    # Какая позиция запроса дала строку чека (Q-3): резка раскладывается на
+    # работу и материал, а материал бывает не всегда — касса по этой карте
+    # показывает в строке корзины ту же сумму, что сервер положит в чек.
+    positions = {}
+    for index, entry in enumerate(items_data):
+        lines = _build_item(receipt, entry)  # creates one or more line items
+        for line in lines:
+            positions[line.pk] = index
+        built += lines
+    receipt.item_positions = positions
     # Заказ из КП в срок и того же состава — по ценам КП (D-153). Иначе
     # минимум «деталь» для реза целого листа, минимум «заказ» и округление
     # «итог одной формулой» видят заказ целиком.

@@ -39,14 +39,40 @@ const partsArea = (w, l, parts) =>
     ? Math.round(Number(w) * Number(l) * Number(parts) * 1000 + 1e-7) / 1000
     : areaOf(w, l);
 
+// Ступень опта для количества — как `Material.piece_price_for_qty` на сервере
+// (Q-3): ступени «от N — цена» плюс пара «опт / опт от»; берётся ступень с
+// самым большим достигнутым порогом. null — опт не включился.
+function wholesaleStep({ wholesale_price, wholesale_min_qty, tiers }, qty) {
+  const steps = (tiers || [])
+    .map((s) => [Number(s.min_qty), Number(s.price)])
+    .filter(([min, price]) => min > 0 && price > 0);
+  if (Number(wholesale_price) > 0 && Number(wholesale_min_qty) > 0)
+    steps.push([Number(wholesale_min_qty), Number(wholesale_price)]);
+  const reached = steps.filter(([min]) => Number(qty) >= min);
+  if (!reached.length) return null;
+  const [min, price] = reached.reduce((a, b) => (b[0] > a[0] ? b : a));
+  return { min, price };
+}
+// Ближайшая недостигнутая ступень — подсказка «опт от N».
+function nextWholesaleStep({ wholesale_price, wholesale_min_qty, tiers }, qty) {
+  const steps = (tiers || []).map((s) => [Number(s.min_qty), Number(s.price)]);
+  if (Number(wholesale_price) > 0 && Number(wholesale_min_qty) > 0)
+    steps.push([Number(wholesale_min_qty), Number(wholesale_price)]);
+  const ahead = steps.filter(([min, price]) => min > 0 && price > 0 && Number(qty) < min);
+  if (!ahead.length) return null;
+  const [min, price] = ahead.reduce((a, b) => (b[0] < a[0] ? b : a));
+  return { min, price };
+}
+const lineStep = (line) =>
+  line.mode === "PIECE"
+    ? wholesaleStep(
+        { wholesale_price: line.wholesale_price, wholesale_min_qty: line.wholesale_min_qty, tiers: line.wholesale_tiers },
+        line.qty
+      )
+    : null;
 // Whole-sheet line where the wholesale price is in effect (qty reached the min).
 function isWholesale(line) {
-  return (
-    line.mode === "PIECE" &&
-    Number(line.wholesale_price) > 0 &&
-    Number(line.wholesale_min_qty) > 0 &&
-    line.qty >= Number(line.wholesale_min_qty)
-  );
+  return !!lineStep(line);
 }
 // Per-unit price of a cart line (for simple lines).
 function unitPrice(line) {
@@ -57,7 +83,8 @@ function unitPrice(line) {
   // Рулон по кв.м изделия (CALC-10): цена за кв.м × площадь изделия.
   if (line.kind === "material-roll-area") return Number(line.price);
   if (line.kind === "material" || line.kind === "material-area") {
-    if (line.mode === "PIECE" && isWholesale(line)) return Number(line.wholesale_price);
+    const step = lineStep(line);
+    if (step) return step.price;
     return Number(line.price);
   }
   return Number(line.unit_price); // per-piece (exterior) or fixed service
@@ -338,6 +365,7 @@ function cartFromReceipt(items, materials, services, t) {
         unitWord: t((m.intake_form || "SHEET") === "ROLL" ? "warehouse.unitRoll" : "warehouse.unitSheet"),
         wholesale_price: Number(m.wholesale_price || 0),
         wholesale_min_qty: Number(m.wholesale_min_qty || 0),
+        wholesale_tiers: m.price_tiers || [],
       });
       return;
     }
@@ -930,6 +958,10 @@ export default function Checkout() {
     if (urgentOn) body.is_urgent = true;
     if (overrideOn) body.discount_percent = discountPct;
     if (clientId) body.client_id = clientId;
+    // Телефон набран без выбора из подсказки (Q-4): заказ ляжет на того, чей
+    // это номер, — пусть и предпросмотр считает его скидку и договорные цены.
+    // Сервер в предпросмотре никого не заводит, только ищет по номеру.
+    else if (client.phone) body.client = { type: client.type, full_name: client.full_name, company_name: client.company_name, phone: client.phone };
     // Заказ из КП: сервер считает его по ценам КП (в срок и того же состава) или
     // предупреждает «было / сейчас».
     if (quoteId) body.quote_id = quoteId;
@@ -939,12 +971,14 @@ export default function Checkout() {
       if (warranty.orderId) body.warranty_of = warranty.orderId;
     }
     return body;
-  }, [cart, isAdmin, urgentOn, overrideOn, discountPct, clientId, quoteId, warranty.on, warranty.reason, warranty.orderId]);
+  }, [cart, isAdmin, urgentOn, overrideOn, discountPct, clientId, client.type, client.full_name, client.company_name, client.phone, quoteId, warranty.on, warranty.reason, warranty.orderId]);
   const previewKey = previewBody ? JSON.stringify(previewBody) : "";
   const fresh = !!preview && preview.key === previewKey;
   const catalogTotal = fresh ? Number(preview.data.catalog_total) : localCatalogTotal;
   const total = fresh ? Number(preview.data.total_price) : localTotal;
   const rulesChangeTotal = total !== catalogTotal;
+  // Клиент, которого сервер нашёл по набранному телефону (Q-4).
+  const phoneClient = fresh && !clientId && preview.data.client ? preview.data : null;
 
   // Расчёт корзины на сервере — с задержкой, чтобы не дёргать его на каждую
   // цифру. Ничего не сохраняется: это тот же расчёт, что при оформлении, но
@@ -981,19 +1015,41 @@ export default function Checkout() {
   // Маржа каждой позиции корзины (админ, бухгалтер): строки ответа сервера идут
   // в порядке корзины, и только рез раскладывается на две (работа + материал).
   // Не сошлось число строк — построчную маржу не показываем, итоговая остаётся.
+  // Строки чека сервера по позициям корзины (Q-3). Сервер помечает каждую
+  // строку номером позиции запроса (`position`): резка раскладывается на работу
+  // и материал, материал бывает не всегда. Не у каждой позиции нашлась строка
+  // (старый сервер, другой состав) — построчно не показываем, остаётся прикидка.
+  const serverGroups = useMemo(() => {
+    if (!fresh || !Array.isArray(preview.data.items)) return null;
+    const groups = cart.map(() => []);
+    for (const it of preview.data.items) {
+      if (it.position == null || !groups[it.position]) return null;
+      groups[it.position].push(it);
+    }
+    return groups.every((g) => g.length) ? groups : null;
+  }, [fresh, preview, cart]);
+  // Сумма позиции корзины — та, что ляжет в чек: минимум «деталь» / «заказ»,
+  // округление итога, ступени опта, договорные цены и скидка (которая на них не
+  // действует) — всё по серверу. Сумма строк = «Итого».
+  const lineServer = useMemo(() => {
+    if (!serverGroups) return null;
+    return serverGroups.map((group) => {
+      const total = group.reduce((sum, it) => sum + Number(it.line_total || 0), 0);
+      const catalog = group.reduce((sum, it) => sum + Number(it.catalog_total ?? it.line_total ?? 0), 0);
+      return { total, catalog, min: group.some((it) => it.min_applied) };
+    });
+  }, [serverGroups]);
+  const lineShown = (l, i) =>
+    lineServer ? lineServer[i] : { total: ruledTotal(l, rules), catalog: lineTotal(l) };
+
   const lineMargins = useMemo(() => {
-    if (!fresh || preview.data.margin == null || !Array.isArray(preview.data.items)) return null;
-    const counts = cart.map((l) => (l.kind === "cutting" ? 2 : 1));
-    if (counts.reduce((a, b) => a + b, 0) !== preview.data.items.length) return null;
-    let at = 0;
-    return cart.map((_, i) => {
-      const group = preview.data.items.slice(at, at + counts[i]);
-      at += counts[i];
+    if (!serverGroups || preview.data.margin == null) return null;
+    return serverGroups.map((group) => {
       const sold = group.reduce((sum, it) => sum + Number(it.line_total || 0), 0);
       const cost = group.reduce((sum, it) => sum + Number(it.cost_total || 0), 0);
       return { sold, cost, margin: sold - cost, pct: sold > 0 ? Math.round(((sold - cost) / sold) * 100) : 0 };
     });
-  }, [fresh, preview, cart]);
+  }, [serverGroups, preview]);
 
   // Ставка работы для пары «станок × материал» — у сервера: матрица ставок,
   // ставка станка или материала и коэффициент по толщине (CALC-02, CALC-05).
@@ -1023,6 +1079,33 @@ export default function Checkout() {
       alive = false;
     };
   }, [rateKey]);
+
+  // То же для монтажа по кв.м (Q-5): ставка услуги для выбранного материала —
+  // матрица, коэффициент толщины, договорная. Вписанную руками не трогаем.
+  const installRateKey =
+    cut && cut.service && cut.service.uses_area && !cut.service.uses_running_meter &&
+    !cut.engraving && !cut.waste && cut.materialId
+      ? `${cut.service.id}:${cut.materialId}:${clientId || ""}`
+      : "";
+  useEffect(() => {
+    if (!installRateKey) return undefined;
+    const [sid, mid, cid] = installRateKey.split(":");
+    let alive = true;
+    api
+      .get("/services/rate/", { params: { service: sid, material: mid, ...(cid ? { client: cid } : {}) } })
+      .then((r) => {
+        if (!alive) return;
+        setCut((c) =>
+          c && c.service && !c.cutRateEdited && String(c.service.id) === sid && String(c.materialId) === mid
+            ? { ...c, cutRate: String(r.data.rate) }
+            : c
+        );
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [installRateKey]);
 
   // Шлюз оплаты — заглушка: «Онлайн» вести некуда, кнопка скрыта (CLI-09).
   // Черновик мог сохранить этот способ раньше — возвращаем наличные.
@@ -1161,15 +1244,18 @@ export default function Checkout() {
     }
     if (p.uses_area) {
       // Interior install configurator (area × work rate + material).
-      const m0 = areaMaterials[0];
+      // Материал не предвыбираем (Q-5): первый в списке — случайный, и заказ
+      // молча уезжал на чужой материал. Ставка — самой услуги за кв.м, а не
+      // ставка реза материала за пог.м; точную (матрица, толщина, договорная)
+      // подставит сервер, когда выберут материал.
       setCut({
         service: p,
-        materialId: m0?.id ? String(m0.id) : "",
+        materialId: "",
         width: "",
         length: "",
         running_meters: "",
-        matPrice: m0 ? String(matSqm(m0)) : "",
-        cutRate: m0 ? String(m0.cut_rate_per_pm ?? 0) : "",
+        matPrice: "",
+        cutRate: String(contractRate(p.id) ?? Number(p.rate_flat || 0)),
       });
       return;
     }
@@ -1179,12 +1265,29 @@ export default function Checkout() {
     addOrInc({ ...p, unit_price });
   }
 
-  function addOrInc(product) {
+  // Кладёт позицию в корзину сразу с нужным количеством (Q-1: 0,5 кг — это
+  // 0,5, а не «сначала 1, потом заменить»). Та же позиция ещё раз ПРИБАВЛЯЕТСЯ
+  // (Q-2: 1 лист + 3 = 4), но только если партия и цена те же — иначе это
+  // другая строка чека, и вторая цена или партия не должны теряться.
+  function addOrInc(product, qty = 1) {
+    const add = Number(qty) > 0 ? Number(qty) : 1;
+    const same = (l) =>
+      l.kind !== "cutting" &&
+      (l.lotId ?? null) === (product.lotId ?? null) &&
+      Number(l.price ?? l.unit_price ?? 0) === Number(product.price ?? product.unit_price ?? 0) &&
+      !!l.priceEdited === !!product.priceEdited;
     setCart((prev) => {
-      const found = prev.find((l) => l.key === product.key && l.kind !== "cutting");
-      if (found) return prev.map((l) => (l.key === product.key ? { ...l, qty: l.qty + 1 } : l));
       const kind = product.kind === "material" ? "material" : "service";
-      return [...prev, { ...product, kind, qty: 1 }];
+      const found = prev.find((l) => l.key === product.key && same(l));
+      if (found) {
+        // Сумма дробных без хвоста double: 0.1 + 0.2 → 0.3.
+        const qtySum = (a) => Math.round((Number(a) + add) * 1000) / 1000;
+        return prev.map((l) => (l === found ? { ...l, qty: qtySum(l.qty) } : l));
+      }
+      // Ключ уже занят строкой с другой ценой или партией — своя строка.
+      const taken = prev.some((l) => l.key === product.key);
+      const key = taken ? `${product.key}~${Date.now()}` : product.key;
+      return [...prev, { ...product, key, kind, qty: add }];
     });
   }
 
@@ -1303,11 +1406,16 @@ export default function Checkout() {
       const m = cut.material;
       // Штучно: лист/рулон целиком.
       if (cut.mode === "PIECE") {
-        const q = Number(cut.qty) || 1;
+        const q = Number(String(cut.qty ?? "").replace(",", ".")) || 1;
         // Цену за штуку админ может перебить прямо в кассе. Пока он её не
         // трогал, шлём её на сервер НЕ ЯВНО — иначе оптовая цена, которую
         // сервер включает сам от нужного количества, была бы затёрта розничной.
         const edited = !!cut.priceEdited;
+        // Договорная цена листа клиента (Q-3): окно уже показало её, строка
+        // корзины должна прикидывать по ней же, а не по каталогу. Опт к
+        // договорной не добавляется — она и есть цена этого клиента.
+        const contractPiece = m.is_roll_material ? contractMaterial(m.id, "PIECE") : null;
+        const hasContract = !edited && contractPiece != null;
         addOrInc({
           key: `M${m.id}-PIECE`, kind: "material", id: m.id, name: m.name,
           lotId: cutSheetLotPicked ? cutSheetLotPicked.id : null,
@@ -1316,15 +1424,17 @@ export default function Checkout() {
           // материала её там не бывает вовсе — там обычная розничная.
           price: edited
             ? Number(cut.piecePrice || 0)
+            : hasContract
+            ? Number(contractPiece)
             : Number((m.is_roll_material ? m.piece_price : m.price_per_unit) || 0),
           mode: "PIECE",
           priceEdited: edited,
           unitWord: m.is_roll_material ? wholeUnitOf(m) : t(`unit.${m.unit || "PIECE"}`),
-          wholesale_price: edited ? 0 : Number(m.wholesale_price || 0),
-          wholesale_min_qty: edited ? 0 : Number(m.wholesale_min_qty || 0),
-        });
-        // addOrInc adds qty 1; bump to requested count.
-        if (q > 1) setCart((prev) => prev.map((l) => (l.key === `M${m.id}-PIECE` ? { ...l, qty: q } : l)));
+          wholesale_price: edited || hasContract ? 0 : Number(m.wholesale_price || 0),
+          wholesale_min_qty: edited || hasContract ? 0 : Number(m.wholesale_min_qty || 0),
+          // Ступени опта (Q-3): прикидка корзины берёт ту же ступень, что сервер.
+          wholesale_tiers: edited || hasContract ? [] : m.price_tiers || [],
+        }, q);
         // Целый лист тоже можно резать: отдельная строка работы (пог.м × ставка).
         const runM = Number(cut.running_meters) || 0;
         const pieceSvc = svcById(cut.cutServiceId);
@@ -1430,10 +1540,13 @@ export default function Checkout() {
     const mat = materials.find((m) => m.id === Number(cut.materialId));
     if (!mat) return;
     setCart((prev) => [...prev, {
-      key: `C${s.id}-${mat.id}-${cart.length}`, kind: "cutting",
+      key: `C${s.id}-${mat.id}-${prev.length}`, kind: "cutting",
       serviceId: s.id, name: s.name,
       materialId: mat.id, materialName: mat.name, materialPrice: matPrice,
-      rate: Number(s.rate_flat),
+      // Вписанные админом цена материала и ставка уходят на сервер (Q-5):
+      // без флагов `lineToItem` их не отправлял, и в чек шёл каталог.
+      materialPriceEdited: !!cut.matPriceEdited,
+      rate: Number(cut.cutRate ?? s.rate_flat ?? 0), rateEdited: !!cut.cutRateEdited,
       width: w, length: l, area, runM: area, rm: false, qty: 1,
     }]);
     setCut(null);
@@ -1898,7 +2011,10 @@ export default function Checkout() {
   const cutWorkRate = cut?.engraving
     ? engRate * cutPasses
     : cut?.service
-    ? (cut.service.uses_running_meter ? Number(cut.cutRate || 0) : Number(cut.service.rate_flat))
+    ? (cut.service.uses_running_meter
+        ? Number(cut.cutRate || 0)
+        // Монтаж по кв.м: ставка из окна (вписанная или от сервера), Q-5.
+        : Number(cut.cutRate ?? cut.service.rate_flat ?? 0))
     : cutWorkOn
     ? Number(cut?.cutRate || 0)
     : 0;
@@ -1909,15 +2025,31 @@ export default function Checkout() {
   const cutRunM = cut?.service ? cutArea : isMatModal ? +(cutRunMOne * cutParts).toFixed(3) : 0;
   const cutWork = cutWorkOn ? cutWorkRate * cutRunM : 0;
   const cutMaterialSum = cutMatSqm * cutArea;
-  const cutPieceQty = Number(cut?.qty) || 1;
+  const cutPieceQty = Number(String(cut?.qty ?? "").replace(",", ".")) || 1;
   // Цену за штуку админ может перебить прямо в кассе. Пока не трогал — работает
   // оптовая цена; вписанная руками цена оптовую отменяет (иначе непонятно, что
-  // победило: та, что видишь в поле, или та, что включилась сама).
+  // победило: та, что видишь в поле, или та, что включилась сама). Договорная
+  // цена листа клиента тоже отменяет опт — так считает сервер.
   const cutPriceEdited = !!cut?.priceEdited;
-  const cutWholeMin = cutPiece && !cutPriceEdited ? Number(cut.material.wholesale_min_qty || 0) : 0;
-  const cutWholePrice = cutPiece && !cutPriceEdited ? Number(cut.material.wholesale_price || 0) : 0;
-  const cutPieceWholesale = cutPiece && cutWholePrice > 0 && cutWholeMin > 0 && cutPieceQty >= cutWholeMin;
-  const cutPieceUnit = cutPieceWholesale ? cutWholePrice : Number(cut?.piecePrice || 0);
+  const cutPieceContract =
+    cutPiece && !cutPriceEdited && cut.material.is_roll_material
+      ? contractMaterial(cut.material.id, "PIECE")
+      : null;
+  const cutWholeSrc =
+    cutPiece && !cutPriceEdited && cutPieceContract == null
+      ? {
+          wholesale_price: cut.material.wholesale_price,
+          wholesale_min_qty: cut.material.wholesale_min_qty,
+          tiers: cut.material.price_tiers,
+        }
+      : null;
+  // Ступени опта целиком (Q-3), а не одна пара «опт / опт от».
+  const cutWholeStep = cutWholeSrc ? wholesaleStep(cutWholeSrc, cutPieceQty) : null;
+  const cutWholeNext = cutWholeSrc ? nextWholesaleStep(cutWholeSrc, cutPieceQty) : null;
+  const cutWholeMin = cutWholeNext ? cutWholeNext.min : 0;
+  const cutWholePrice = cutWholeNext ? cutWholeNext.price : 0;
+  const cutPieceWholesale = !!cutWholeStep;
+  const cutPieceUnit = cutWholeStep ? cutWholeStep.price : Number(cut?.piecePrice || 0);
   const cutPieceTotal = cutPiece ? cutPieceQty * cutPieceUnit : 0;
   // «Весь лист» тоже можно резать: работа = пог.м × ставка реза материала.
   const cutPieceRunM = Number(cut?.running_meters) || 0;
@@ -2277,10 +2409,19 @@ export default function Checkout() {
                 <div className="cl-total">
                   {/* «Каталог → итог»: правила прайса меняют строку — старая
                       цена зачёркнута рядом, чтобы кассир видел, откуда сумма. */}
-                  {ruledTotal(l, rules) !== lineTotal(l) && (
-                    <s className="muted cl-was">{formatNumber(lineTotal(l))}</s>
-                  )}
-                  {formatNumber(ruledTotal(l, rules))}
+                  {(() => {
+                    // Пока ответ сервера не пришёл — прикидка; пришёл — его
+                    // сумма, та же, что в «Итого» и в чеке (Q-3).
+                    const shown = lineShown(l, cart.indexOf(l));
+                    return (
+                      <>
+                        {shown.total !== shown.catalog && (
+                          <s className="muted cl-was">{formatNumber(shown.catalog)}</s>
+                        )}
+                        {formatNumber(shown.total)}
+                      </>
+                    );
+                  })()}
                 </div>
                 <button className="ghost" onClick={() => removeLine(l.key)} title={t("common.delete")} aria-label={t("common.delete")}><Icon name="x" size={16} /></button>
               </div>
@@ -2339,6 +2480,20 @@ export default function Checkout() {
                 </p>
               )
             )}
+            {/* Телефон набран без выбора из подсказки, а номер уже есть в базе
+                (Q-4): заказ ляжет на этого клиента — говорим заранее, и итог
+                уже посчитан с его скидкой и договорными ценами. */}
+            {phoneClient && (
+              <p className="pos-discount">
+                {Number(phoneClient.discount_percent) > 0
+                  ? t("checkout.phoneClientDiscount", {
+                      name: phoneClient.client_name || client.phone,
+                      n: formatNumber(phoneClient.discount_percent, { max: 2 }),
+                    })
+                  : t("checkout.phoneClient", { name: phoneClient.client_name || client.phone })}
+                {phoneClient.client_name_mismatch && ` ${t("checkout.phoneClientOtherName")}`}
+              </p>
+            )}
             {/* Гарантия / переделка за счёт цеха (админ): цены строк 0,
                 материал списывается, себестоимость видна в марже исходного заказа. */}
             {isAdmin && (
@@ -2390,13 +2545,18 @@ export default function Checkout() {
                 <s className="muted">{formatMoney(catalogTotal)}</s>
               </div>
               <div className="muted" style={{ fontSize: 12 }}>
-                {[
-                  urgentOn ? t("checkout.rulesUrgency", { n: formatNumber(urgencyPct, { max: 2 }) }) : null,
-                  discountPct > 0 ? t("checkout.rulesDiscount", { n: formatNumber(discountPct, { max: 2 }) }) : null,
-                  minHit ? t("checkout.rulesMinimum") : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
+                {/* Что сработало — по ответу сервера (Q-3): «Минимум строки»
+                    только если минимум и правда применён, скидка — та, что
+                    сервер взял (в т.ч. клиента, найденного по телефону). */}
+                {fresh
+                  ? rulesLabel(preview.data, t)
+                  : [
+                      urgentOn ? t("checkout.rulesUrgency", { n: formatNumber(urgencyPct, { max: 2 }) }) : null,
+                      discountPct > 0 ? t("checkout.rulesDiscount", { n: formatNumber(discountPct, { max: 2 }) }) : null,
+                      minHit ? t("checkout.rulesMinimum") : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
               </div>
             </div>
           )}
@@ -2971,7 +3131,16 @@ export default function Checkout() {
                 value={cut.materialId}
                 onChange={(e) => {
                   const m = materials.find((x) => x.id === Number(e.target.value));
-                  setCut({ ...cut, materialId: e.target.value, matPrice: m ? String(matSqm(m)) : "", cutRate: m ? String(m.cut_rate_per_pm ?? 0) : "" });
+                  // Цена материала — действующая (договорная клиента, иначе
+                  // каталог), вписанная руками — остаётся. Ставка работы —
+                  // услуги, её уточнит сервер (эффект `installRateKey`).
+                  setCut({
+                    ...cut,
+                    materialId: e.target.value,
+                    matPrice: cut.matPriceEdited
+                      ? cut.matPrice
+                      : m ? String(contractMaterial(m.id, "SQM") ?? matSqm(m)) : "",
+                  });
                 }}
               >
                 <option value="">—</option>
@@ -3556,7 +3725,16 @@ export default function Checkout() {
                     <input type="number" step="any" value={cut.matPrice ?? ""} onChange={(e) => setCut({ ...cut, matPrice: e.target.value, matPriceEdited: true })} />
                   </Field>
                   {cutWorkOn && (
-                    <Field className="grow" style={{ margin: 0 }} label={t("checkout.cutRateLabel")}>
+                    <Field
+                      className="grow"
+                      style={{ margin: 0 }}
+                      // Монтаж считается за кв.м, а не за пог.м реза (Q-5).
+                      label={
+                        cut.service && !cut.service.uses_running_meter
+                          ? t("checkout.installRateLabel")
+                          : t("checkout.cutRateLabel")
+                      }
+                    >
                       <input type="number" step="any" value={cut.cutRate ?? ""} onChange={(e) => setCut({ ...cut, cutRate: e.target.value, cutRateEdited: true })} />
                     </Field>
                   )}
@@ -3644,7 +3822,7 @@ export default function Checkout() {
                     </span>
                     <span>{cutPieceUnit} × {cutPieceQty} = {ceilSom(cutPieceTotal)}</span>
                   </div>
-                  {!cutPieceWholesale && cutWholePrice > 0 && cutWholeMin > 0 && (
+                  {cutWholePrice > 0 && cutWholeMin > 0 && (
                     <div className="crow" style={{ paddingTop: 0 }}>
                       <span className="muted" style={{ fontSize: 12 }}>
                         {t("checkout.wholesaleFrom", { n: cutWholeMin, price: cutWholePrice })}

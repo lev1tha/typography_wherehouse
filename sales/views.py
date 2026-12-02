@@ -849,11 +849,20 @@ class ReceiptViewSet(viewsets.ModelViewSet):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
 
+        # Клиент, набранный в кассе телефоном без выбора из подсказки (Q-4):
+        # заказ ляжет на того, чей это номер, — значит, и предпросмотр, и
+        # договорные цены считаем по нему. Раньше предпросмотр шёл без клиента,
+        # и сумма на «Оформить» расходилась с чеком на его скидку.
+        phone_match = None
+        if data.get("client_id") is None and data.get("client"):
+            phone = (data["client"].get("phone") or "").strip()
+            phone_match = find_client_by_phone(phone) if phone else None
+
         # Ставка, присланная окном без правки (равна договорной или каталожной),
         # — не ручная цена: ни «цены вручную», ни отказа складовщику (S1 №1).
         contracts = (
             {} if data.get("is_warranty")
-            else contract_prices_for(getattr(data.get("client_id"), "pk", None))
+            else contract_prices_for(getattr(data.get("client_id") or phone_match, "pk", None))
         )
         for entry in data["items"]:
             drop_unchanged_prices(entry, contracts)
@@ -879,8 +888,14 @@ class ReceiptViewSet(viewsets.ModelViewSet):
 
         client = data.get("client_id")
         name_mismatch = False
-        if client is None and data.get("client") and not dry_run:
-            client, name_mismatch = self._resolve_inline_client(data["client"])
+        if client is None and data.get("client"):
+            if dry_run:
+                # Предпросмотр ничего не заводит и реферера не пишет — только
+                # находит существующего клиента по номеру.
+                client = phone_match
+                name_mismatch = bool(client) and _name_differs(client, data["client"])
+            else:
+                client, name_mismatch = self._resolve_inline_client(data["client"])
 
         # Заказ из КП (D-153): КП есть, не отменено и не оформлено — иначе 400/409.
         # КП в срок — срочность и скидка КП (условия, которые назвали клиенту).
@@ -1012,6 +1027,7 @@ class ReceiptViewSet(viewsets.ModelViewSet):
                     mark_quote_ordered(quote, receipt)
                 if dry_run:
                     payload = self._preview_payload(receipt, request)
+                    payload["client_name_mismatch"] = name_mismatch
                     transaction.set_rollback(True)
         except InsufficientStock as e:
             # `code` — касса по нему закрывает «Оформить», пока нехватка видна (RU-N20).
@@ -1083,6 +1099,11 @@ class ReceiptViewSet(viewsets.ModelViewSet):
         payload["dry_run"] = True
         payload["warnings"] = strip_cost(getattr(receipt, "cost_warnings", []), request.user)
         payload["confirm_warnings"] = getattr(receipt, "order_warnings", [])
+        # Номер позиции корзины у каждой строки чека (Q-3): касса показывает в
+        # строке корзины сумму сервера, а не свою прикидку.
+        positions = getattr(receipt, "item_positions", {})
+        for item in payload.get("items") or []:
+            item["position"] = positions.get(item.get("id"))
         return payload
 
     @action(detail=True, methods=["post"])
